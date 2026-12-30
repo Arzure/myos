@@ -18,18 +18,39 @@
 make run
 ```
 
-终端输出（全部为真实运行结果）：
+终端输出（全部为真实运行结果；进入 echo 后需要键盘交互，测试时用管道模拟输入）：
 
 ```
 myos: boot ok
+bss_buf[3] = 0x0000000000000000
+bss_buf[9] = 0x0000000000000000
 vbar_el1 = 0x0000000040000800
 spsel    = 0x0000000000000001
-triggering svc...
-S
 
-[EXC] sync exception
-  ESR_EL1 = 0x0000000056000000
-  ELR_EL1 = 0x0000000040001094
+--- exception experiments ---
+[1] svc #0x1234
+
+[EXC] sync, EC=0x0000000000000015  ESR=0x0000000056001234
+  class: SVC (syscall), imm16 = 0x0000000000001234
+  elr untouched -> eret resumes after svc
+[1] returned
+[2] undefined instruction
+
+[EXC] sync, EC=0x0000000000000000  ESR=0x0000000002000000
+  class: UNKNOWN (undefined instruction?)
+  elr += 4 -> skip bad instruction
+[2] returned
+[3] data abort: read 0x100000000
+
+[EXC] sync, EC=0x0000000000000025  ESR=0x0000000096000010
+  class: DATA ABORT (current EL)
+  FAR=0x0000000100000000  DFSC=0x0000000000000010
+  elr += 4 -> skip faulting instruction
+[3] returned
+--- all exceptions returned ---
+
+echo> hi os
+echo>
 ```
 
 逐行解释：
@@ -37,14 +58,15 @@ S
 | 输出 | 含义 |
 |------|------|
 | `myos: boot ok` | 启动汇编全部执行成功，进入了 C 代码 |
-| `vbar_el1 = 0x40000800` | 异常向量表的内存地址（为什么是这个数，见 §11） |
+| `bss_buf[*] = 0x0` | BSS 实验：未初始化全局数组为全 0，boot.S 清零循环生效（`__bss_size = 0xa`，见 §14 彩蛋） |
+| `vbar_el1 = 0x40000800` | 异常向量表的内存地址（为什么是这个数，见 §11、§32） |
 | `spsel = 0x1` | 栈指针选择位为 1，表示 EL1 使用专属的 `SP_EL1` |
-| `triggering svc...` | 即将主动执行 `svc #0` 指令（系统调用） |
-| `S` | 异常确实进了向量表——`exc.S` 的汇编 handler 用最原始方式打的标记 |
-| `ESR_EL1 = 0x56000000` | 异常原因。高 6 位（bit31~26）为 `0x15` = 21，含义是"AArch64 状态下执行了 svc 指令" |
-| `ELR_EL1 = 0x40001094` | 异常返回地址。`svc` 指令实际位于 `0x40001090`（反汇编验证过），`0x40001094` 正是它的下一条指令——AArch64 对 SVC 的返回地址规定为"下一条指令" |
+| `[1] svc #0x1234` → `EC=0x15` | 系统调用异常，imm16=0x1234 被硬件记录进 ESR 的 ISS 字段；处理完 eret 返回，打印 `[1] returned`（机制见 §36） |
+| `[2] undefined instruction` → `EC=0x00` | 故意执行非法指令 `.word 0`（UDF #0），QEMU 报为 Uncategorized；elr+4 跳过后返回 |
+| `[3] data abort` → `EC=0x25` | 读未映射地址 0x100000000 触发数据访问异常；FAR 记录出错地址、DFSC=0x10 是细分原因；elr+4 跳过出错指令后返回 |
+| `echo> hi os` | 提示符后键入的字符被逐字回显：屏幕上的字是内核从串口读出后亲手打回来的（QEMU raw 模式下终端不显示按键），回车（\r）回显为 \r\n 换行 |
 
-之后内核死循环停机（`while(1)`），因为异常处理完没有能力恢复现场继续运行。
+三种异常全部"处理并返回"之后进入 echo 回显循环。svc 单异常实验的详细解读见 §33–§35；异常返回机制（保存现场/恢复/eret）见 §36。
 
 > 退出 QEMU：先按 `Ctrl+A`，松开后再按 `X`。
 
@@ -842,9 +864,67 @@ aarch64-none-elf-objdump -d myos.elf | grep -B2 -A2 40001094
 
 ---
 
+## 36. 异常返回机制：保存现场 → 分类处理 → eret（异常深化实验）
+
+上一轮（§33–§35）svc 异常处理完只能死循环——内核"回不来"。本轮补上异常处理的最后一环：**保存现场 → C 分类处理 → 恢复现场 → eret 返回**。这就是"系统调用执行完还能回到用户程序"的本质，也是未来上下文切换/进程调度的原型。
+
+### 栈帧布局（exc.S，272 字节，16 字节对齐）
+
+| 偏移 | 内容 | 说明 |
+|---|---|---|
+| +0 | elr_el1 | 异常返回地址，**C 函数可修改它来控制回到哪条指令** |
+| +8 | spsr_el1 | 异常前的处理器状态（eret 会整体恢复 PSTATE） |
+| +16+8·i | x0~x29 | stp 成对保存 |
+| +256 | x30 | 链接寄存器 |
+
+272 = 264 有效字节 + 8 填充，保证 16 对齐（AArch64 要求 SP 访问对齐）。帧放在栈上而非固定内存，因为异常可能嵌套，栈天然支持层层嵌套。
+
+### 保存/恢复的顺序陷阱：x16/x17 为什么最后还原
+
+写 `elr/spsr` 需要临时寄存器，但异常刚发生时 x0~x30 全是"被打断程序"的活数据。解法：先把全部寄存器（含 x16/x17）压栈 → 才敢借 x16 当临时寄存器读 elr/spsr 存进栈帧。恢复时反向操作：把 elr/spsr 读进 x16/x17 → 恢复其余寄存器 → `msr elr_el1 / spsr_el1` → **最后**从栈帧还原 x16/x17 本尊。如果先恢复 x16 再用它写 elr，写入的就是旧值而不是返回地址——顺序错一步，eret 就跳到天外。
+
+### C 分类器：按 EC 字段派发（三种异常实测）
+
+| 实验 | EC 实测 | ESR 实测 | 硬件记录的信息 | 返回方式 |
+|---|---|---|---|---|
+| `svc #0x1234` | 0x15 | 0x56001234 | ISS 低 16 位 = imm16 = 0x1234 | ELR 已指下一条指令（SVC 规定），**原样 eret** |
+| `.word 0`（UDF #0） | 0x00 | 0x02000000 | bit25 IL=1（32 位指令长度），ISS=0 | ELR 指向非法指令**本身**，elr+=4 跳过 |
+| 读 0x100000000（未映射） | 0x25 | 0x96000010 | DFSC=0x10 同步外部总线错误；FAR=0x100000000 出错地址 | ELR 指向出错访存指令**本身**，elr+=4 跳过 |
+
+三条规律：
+- **SVC 特殊**：返回地址是"下一条指令"，eret 后自然继续——这就是系统调用返回后不会重新执行 svc 的原因
+- **故障类异常**（UDEF/Data Abort）：返回地址指向**出错指令本身**（便于重试）。真实内核会先修复原因（如换页）再重试同一条指令；演示内核没有修复能力，选择 elr+4 跳过
+- **FAR/DFSC**：Data Abort 时 FAR_EL1 = 出错的访存地址，ISS 低 6 位 DFSC 细分原因（0x10 = 同步外部总线错误，即 QEMU 对未映射地址的反馈）
+
+### 实测输出
+
+```
+[1] svc #0x1234
+[EXC] sync, EC=0x15  ESR=0x56001234
+  class: SVC (syscall), imm16 = 0x1234
+  elr untouched -> eret resumes after svc
+[1] returned          ← eret 返回成功的标志
+[2] undefined instruction
+[EXC] sync, EC=0x00  ESR=0x02000000
+[2] returned
+[3] data abort: read 0x100000000
+[EXC] sync, EC=0x25  ESR=0x96000010
+  FAR=0x100000000  DFSC=0x10
+[3] returned
+--- all exceptions returned ---
+```
+
+（完整十六进制宽度见 §1 的运行输出。）
+
+### 与上下文切换的关系
+
+handler 能改 frame->elr，就意味着异常返回位置完全由软件掌控。上下文切换的本质 = 在定时器中断里保存 A 的现场 → 换 sp 到 B 的栈 → 把 B 的现场写回栈帧 → eret 到 B 上次停下的地方。本轮的栈帧就是未来的 `task_struct` 核心。
+
+---
+
 # 第四部分 附录
 
-## 36. 原理相关 FAQ
+## 37. 原理相关 FAQ
 
 **Q：为什么 `vbar_el1` 恰好是 `0x40000800`？**
 kernel.ld 把 `.text.boot` 排在 `0x40000000`，boot.S 的代码占前面 0x800 字节以内（实测 .text.boot 里向量表在 0x40000800，boot.S 内容 0xa0 字节在它之前），exc.S 与 boot.S 同段所以向量表紧跟其后。
@@ -861,12 +941,15 @@ kernel.ld 把 `.text.boot` 排在 `0x40000000`，boot.S 的代码占前面 0x800
 **Q：栈到底多大、在哪？**
 `kernel.ld` 圈了 64KB（0x10000），范围 `0x400012f0 ~ 0x400112f0`。栈从高地址向低地址生长，所以 sp 设成栈"顶"（高地址端）`0x400112f0`。
 
-## 37. 下一步可以做什么
+**Q：链接时的警告 `LOAD segment with RWX permissions` 要紧吗？**
+不要紧。裸机内核整个塞在单个 LOAD 段里，读写执行权限没有分开，所以链接器提醒一次。真实内核会用 MMU 把 .text（只读可执行）/.data（可写）分页保护——那是“内存管理”阶段的事。
+
+## 38. 下一步可以做什么
 
 按难度从低到高：
 
 1. **完善串口读**：uart.c 已使能接收（RXE），加 `uart_getc()`，做一个串口回显（echo）程序 ✅ **已完成**（`uart_getc()` 已实现，kmain 主体现在是 echo 回显循环；svc 实验以 `#if 0` 保留在 kernel.c）
-2. **解析 ESR 更细**：按 EC 字段区分 svc / 缺页 / 未定义指令，打印人类可读的原因
+2. **解析 ESR 更细**：按 EC 字段区分 svc / 缺页 / 未定义指令，打印人类可读的原因 ✅ **已完成**（exc.c 按 EC 派发，svc/UDEF/Data Abort 三种异常实测处理并 eret 返回，见 §36）
 3. **给 kmain 加个全局变量**：亲眼看 `__bss_size` 从 0 变非 0、清 BSS 循环真正转起来（§14 彩蛋）✅ **已完成**（`bss_buf[10]` 已加入，`__bss_size = 0xa`，运行输出含 bss_buf 打印）
 4. **实现 IRQ 中断**：QEMU virt 的中断控制器叫 GIC，接上定时器中断是迈向"可调度内核"的第一步
 5. **内存管理**：解析 QEMU 传来的内存信息，实现简单的页分配器，再进一步做 MMU 页表
