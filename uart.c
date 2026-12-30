@@ -48,6 +48,14 @@ void uart_putc(char c) {
     mmio_write(UART_DR, (uint32_t)c);          /* FIFO 有空位了，把字节写进数据寄存器 */
 }
 
+char uart_getc(void) {
+    while (mmio_read(UART_FR) & (1UL << 4))   /* bit4 = RXFE：接收 FIFO 空（Empty）就一直等。
+                                               * 与 TXFF 对称：TXFF=1 不能写，RXFE=1 不能读 */
+        ;
+    return (char)(mmio_read(UART_DR) & 0xFF); /* 读数据寄存器。DR 是 32 位：低 8 位是数据，
+                                               * bit11~8 是错误标志（溢出/校验错等），必须掩掉 */
+}
+
 void uart_puts(const char* s) {
     while (*s) {
         if (*s == '\n') uart_putc('\r');  /* 终端约定换行必须输出 \r\n 两个字符 */
