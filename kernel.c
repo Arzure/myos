@@ -73,22 +73,22 @@ void kmain(void) {
      * 最后 eret 回到这里继续执行——这就是"系统调用能返回"的本质。 */
     uart_puts("\n--- exception experiments ---\n");
 
-    uart_puts("[1] svc #0x1234\n");
+    uart_puts("\n[1] svc #0x1234");
     __asm__ volatile("svc #0x1234");       /* 系统调用异常：imm16=0x1234 进 ESR 的 ISS 字段 */
     uart_puts("[1] returned\n");           /* 能打印 = eret 返回成功 */
 
-    uart_puts("[2] undefined instruction\n");
+    uart_puts("\n[2] undefined instruction");
     __asm__ volatile(".word 0x00000000");  /* 0x00000000 = UDF #0，一条非法指令 */
     uart_puts("[2] returned\n");
 
-    uart_puts("[3] data abort: read 0x100000000\n");
+    uart_puts("\n[3] data abort: read 0x100000000");
     {
         volatile uint64_t bad = *(volatile uint64_t*)0x100000000ULL;  /* 4GB 处：QEMU virt 未映射区域 */
         (void)bad;
     }
     uart_puts("[3] returned\n");
 
-    uart_puts("--- all exceptions returned ---\n");
+    uart_puts("\n--- all exceptions returned ---\n");
 
     /* ---- echo 回显循环 ----
      * uart_getc 阻塞等键盘：QEMU -nographic 下你在终端敲的键
